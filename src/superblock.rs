@@ -156,6 +156,8 @@ pub struct Member {
     pub number: u32,
     /// What it does.
     pub role: Role,
+    /// Where the superblock is on the member, in bytes.
+    pub super_offset: u64,
     /// The update counter; a member with a lower one missed writes.
     pub events: u64,
     /// Where the array's data starts on this member.
@@ -367,6 +369,7 @@ fn parse_v1(block: &[u8], version: Version, offset: u64, len: u64) -> Option<Mem
         raid_disks,
         number,
         role,
+        super_offset: offset,
         events: le64(block, 0xC8)?,
         data_offset,
         data_len,
@@ -459,6 +462,7 @@ fn parse_v0(block: &[u8], offset: u64, len: u64) -> Option<Member> {
         raid_disks,
         number,
         role,
+        super_offset: offset,
         events: u64::from(w(events_high)?) << 32 | u64::from(w(events_low)?),
         data_offset: 0,
         data_len,
