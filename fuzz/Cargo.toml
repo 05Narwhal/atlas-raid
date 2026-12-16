@@ -1,0 +1,27 @@
+[package]
+name = "atlas-raid-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+atlas-raid = { path = ".." }
+atlas-fs-core = { path = "../../atlas-fs-core" }
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "members"
+path = "fuzz_targets/members.rs"
+test = false
+doc = false
+bench = false

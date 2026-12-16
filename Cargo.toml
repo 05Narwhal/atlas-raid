@@ -1,0 +1,34 @@
+[package]
+name = "atlas-raid"
+version = "26.2.0-a"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "Read Linux MD RAID (mdadm) members and arrays: superblocks 0.90, 1.0, 1.1 and 1.2, grouping, degraded state, RAID 1 reading. Never writes."
+repository = "https://github.com/05Narwhal/atlas-raid"
+documentation = "https://disk-atlas.julianloy.com/docs"
+readme = "README.md"
+keywords = ["raid", "mdadm", "linux", "superblock", "parser"]
+categories = ["filesystem", "parser-implementations"]
+authors = ["Julian A. Loy"]
+
+[features]
+# Builds members by hand for tests.
+test-util = []
+
+[dependencies]
+atlas-fs-core = { version = "26.1.1-a", path = "../atlas-fs-core" }
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+undocumented_unsafe_blocks = "deny"
