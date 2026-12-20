@@ -191,6 +191,8 @@ pub struct Member {
     pub journal: bool,
     /// The superblock sets a feature this crate does not know.
     pub unknown_features: bool,
+    /// A 0.90 superblock written by a big-endian machine (which this crate reads but never writes).
+    pub big_endian: bool,
     /// A rebuild is under way and this member is complete only up to here.
     pub recovered_to: Option<u64>,
     /// The array is being reshaped: its layout is in two states at once.
@@ -405,6 +407,7 @@ fn parse_v1(block: &[u8], version: Version, offset: u64, len: u64) -> Option<Mem
         bitmap: features & FEATURE_BITMAP != 0,
         journal: features & (FEATURE_JOURNAL | FEATURE_PPL) != 0,
         unknown_features: features & !FEATURES_KNOWN != 0,
+        big_endian: false,
         recovered_to,
         reshaping: features & FEATURE_RESHAPE_ACTIVE != 0,
         bad_blocks: features & FEATURE_BAD_BLOCKS != 0,
@@ -503,11 +506,79 @@ fn parse_v0(block: &[u8], offset: u64, len: u64) -> Option<Member> {
         bitmap: w(33)? & SB0_BITMAP != 0,
         journal: false,
         unknown_features: false,
+        big_endian: big,
         recovered_to: None,
         reshaping: w(1)? == 0 && w(2)? == 91,
         bad_blocks: false,
         damage,
     })
+}
+
+/// How many bytes of a superblock `read_len` bytes of which were read are worth reading and
+/// writing back: the whole block, to its checksum.
+pub(crate) fn block_len(source_len: u64, offset: u64) -> usize {
+    let avail = source_len.saturating_sub(offset).min(SB1_LEN as u64);
+    usize::try_from(avail).unwrap_or(SB1_LEN)
+}
+
+/// Turns the array's state in `block` (one member's superblock) to clean or to dirty, counts one
+/// more update and redoes the checksum. Returns how many bytes of `block` changed meaning (all
+/// that the checksum covers), or `None` when `block` is not a superblock this crate writes.
+/// A dirty array is one the kernel resynchronises when it next starts it.
+pub(crate) fn set_state(version: Version, block: &mut [u8], clean: bool) -> Option<usize> {
+    fn put(block: &mut [u8], at: usize, bytes: &[u8]) -> Option<()> {
+        block
+            .get_mut(at..at.checked_add(bytes.len())?)?
+            .copy_from_slice(bytes);
+        Some(())
+    }
+    if version == Version::V090 {
+        if block.len() < SB0_LEN || word(block, 0, false)? != MAGIC {
+            return None;
+        }
+        let state = word(block, 33, false)?;
+        let state = if clean {
+            state | SB0_CLEAN
+        } else {
+            state & !SB0_CLEAN
+        };
+        let events = (u64::from(word(block, 40, false)?) << 32
+            | u64::from(word(block, 39, false)?))
+        .checked_add(1)?;
+        put(block, 33 * 4, &state.to_le_bytes())?;
+        put(
+            block,
+            39 * 4,
+            &u32::try_from(events & 0xFFFF_FFFF).ok()?.to_le_bytes(),
+        )?;
+        put(
+            block,
+            40 * 4,
+            &u32::try_from(events >> 32).ok()?.to_le_bytes(),
+        )?;
+        let sum = checksum_v0(block, false)?;
+        put(block, 38 * 4, &sum.to_le_bytes())?;
+        Some(SB0_LEN)
+    } else {
+        if le32(block, 0)? != MAGIC {
+            return None;
+        }
+        let max_dev = le32(block, 0xDC)?;
+        if max_dev > MAX_DEV {
+            return None;
+        }
+        let size = usize::try_from(max_dev)
+            .ok()?
+            .checked_mul(2)?
+            .checked_add(SB1_FIXED)?;
+        let events = le64(block, 0xC8)?.checked_add(1)?;
+        put(block, 0xC8, &events.to_le_bytes())?;
+        let resync: u64 = if clean { u64::MAX } else { 0 };
+        put(block, 0xD0, &resync.to_le_bytes())?;
+        let sum = checksum_v1(block, size)?;
+        put(block, 0xD8, &sum.to_le_bytes())?;
+        Some(size)
+    }
 }
 
 #[cfg(test)]

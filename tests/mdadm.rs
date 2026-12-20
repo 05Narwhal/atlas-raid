@@ -81,7 +81,14 @@ fn mdadm_arrays_match_what_mdadm_says() {
         if level == Level::Raid1 {
             assert_eq!(array.state, State::Complete, "{name}");
             let source = array.source.as_ref().unwrap();
-            assert_eq!(source.len(), members[0].0.data_len, "{name}");
+            // The size mdadm reports for the array (KiB), which is not the whole data area.
+            let kib: u64 = examine(&text, "Array Size")[0]
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(source.len(), kib * 1024, "{name}");
             // Each leg alone reads the same: that is what a mirror is.
             let one = assemble(&members[1..]).unwrap();
             assert_eq!(one.state, State::Degraded, "{name}");

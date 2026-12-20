@@ -6,6 +6,7 @@
 //! mapping is a plain copy (RAID 0, 1 and 10).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::io::block::{BlockSource, BlockTarget, check_range};
@@ -41,6 +42,8 @@ pub(crate) struct Raid {
     pub(crate) sector: u32,
     /// Runs before the first write goes to the members, and after the last is flushed.
     pub(crate) guard: Option<Arc<dyn crate::dirty::Guard>>,
+    /// A write failed: the array is left marked dirty.
+    pub(crate) failed: AtomicBool,
 }
 
 fn broken() -> Error {
@@ -270,7 +273,7 @@ impl BlockTarget for Raid {
         if let Some(guard) = &self.guard {
             guard.before_write()?;
         }
-        self.pieces(offset, buf.len(), |pos, range| {
+        let result = self.pieces(offset, buf.len(), |pos, range| {
             let part = buf.get(range).ok_or_else(broken)?;
             // Every copy, in order: a cut leaves the first ones written, which the dirty mark
             // tells the kernel to resynchronise.
@@ -283,7 +286,11 @@ impl BlockTarget for Raid {
                 target.write_at(at, part)?;
             }
             Ok(())
-        })
+        });
+        if result.is_err() {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+        result
     }
 
     fn flush(&self) -> Result<()> {
@@ -293,5 +300,14 @@ impl BlockTarget for Raid {
             }
         }
         Ok(())
+    }
+}
+
+impl Drop for Raid {
+    fn drop(&mut self) {
+        if let Some(guard) = &self.guard {
+            let ok = self.flush().is_ok() && !self.failed.load(Ordering::Relaxed);
+            guard.finish(ok);
+        }
     }
 }

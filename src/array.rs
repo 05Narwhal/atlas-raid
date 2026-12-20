@@ -4,10 +4,12 @@
 //! Putting the members of one array together.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::io::block::{BlockSource, BlockTarget, Slice, WritableSlice};
 
+use crate::dirty::{Guard, Superblocks};
 use crate::geometry::{Copies, Parity, chunk_ok};
 use crate::layout::{Geometry, Raid, Slot};
 use crate::superblock::{Level, Member, Role, Uuid};
@@ -317,11 +319,24 @@ fn assemble_inner(inputs: &[Input]) -> Result<Array> {
             target,
         }));
     }
+    // A striped array has no second copy to disagree with: nothing to mark. The others are marked
+    // dirty for as long as they are written.
+    let guard: Option<Arc<dyn Guard>> = (writable && level != Level::Raid0).then(|| {
+        let all = filled
+            .iter()
+            .filter_map(|&(_, index)| {
+                let (member, _, target) = inputs.get(index)?;
+                Some((member.clone(), Arc::clone(target.as_ref()?)))
+            })
+            .collect();
+        Arc::new(Superblocks::new(all)) as Arc<dyn Guard>
+    });
     let raid = Arc::new(Raid {
         geometry,
         slots: parts,
         sector,
-        guard: None,
+        guard,
+        failed: AtomicBool::new(false),
     });
     let state = if present < slots {
         State::Degraded
@@ -381,6 +396,14 @@ fn write_blocker(
     }
     if !reference.clean {
         return reason("the array was not shut down cleanly");
+    }
+    if reference.bitmap {
+        return reason(
+            "the array keeps a write-intent bitmap, which this crate does not keep in step",
+        );
+    }
+    if reference.big_endian {
+        return reason("the superblock was written by a big-endian machine");
     }
     if reference.journal {
         return reason("the array keeps a write journal");

@@ -2,15 +2,24 @@
 
 Linux MD RAID (the arrays `mdadm` makes), in safe Rust, on any
 [`atlas-fs-core`](https://github.com/05Narwhal/atlas-fs-core) block source: a whole disk, a
-partition, or an image of either. **Read only.**
+partition, or an image of either. Reads RAID 0, 1, 4, 5, 6 and 10 (a missing member rebuilt from
+parity or read from its copy); writes RAID 0, 1 and 10 through to the members.
 
 - `probe` finds a member's superblock (0.90, 1.0, 1.1 or 1.2) and describes it. Superblocks
   0.90 and 1.0 sit at the end of a device, so a RAID 1 member starts with the filesystem itself:
   treat anything `probe` returns as a member, never as that filesystem.
 - `assemble` puts members of one array together, leaving out stale, rebuilding and damaged
-  ones, and says what is missing. RAID 1 reads; the other levels are recognised.
+  ones, and says what is missing. Every layout `mdadm` makes is read, complete or degraded (one
+  member gone, two for RAID 6 and 10); an array that cannot be read says why.
+- `assemble_writable` is the same with the members open for writing. `Array::target` is set
+  only for a complete, cleanly shut down RAID 0, 1 or 10 with no write-intent bitmap or journal.
+  RAID 1 and 10 are marked dirty in every member's superblock before the first write and clean
+  after the flush (dropping the last handle), so a power cut leaves an array Linux resynchronises
+  rather than copies that differ in silence.
 
-The layouts follow the public RAID superblock descriptions and were checked against arrays made
+The layouts follow the public RAID superblock descriptions and H. Peter Anvin's "The mathematics
+of RAID-6", and were checked against arrays made by `mdadm` 4.6 (50 of them, byte for byte against
+what the kernel read). No kernel or mdadm source was read.
 by `mdadm` 4.6. No kernel or mdadm source was read.
 
 ## Capabilities
@@ -20,10 +29,10 @@ by `mdadm` 4.6. No kernel or mdadm source was read.
 
 | Feature | Read | Write |
 |---|---|---|
-| Read data | partial (`test:mdadm_arrays_match_what_mdadm_says`): RAID 1 only; other levels are recognised and reported, not read | - |
-| Multi-device | partial (`test:mdadm_arrays_match_what_mdadm_says`): superblocks 0.90, 1.0, 1.1 and 1.2; RAID 1 assembly, degraded too | - |
-| Check | generated images (`test:damaged_superblocks_stay_members_but_take_no_part`): superblock checksums, slot and data bounds, stale and rebuilding members | - |
-| Overwrite | - | not supported |
+| Read data | generated images (`test:every_level_reads_like_the_kernel_complete_and_degraded`): RAID 0, 1, 4, 5, 6 and 10, every layout mdadm makes, byte for byte against what the kernel read from 50 mdadm-made arrays, with every single member left out (every pair for RAID 6 and 10); a parity array that was not shut down cleanly is not rebuilt; reshaping, journals not yet replayed and unknown features are refused | - |
+| Multi-device | generated images (`test:mdadm_arrays_match_what_mdadm_says`): superblocks 0.90, 1.0, 1.1 and 1.2; members grouped by array, stale and rebuilding members left out, degraded arrays named | - |
+| Check | generated images (`test:damaged_superblocks_stay_members_but_take_no_part`): superblock checksums, slot, size and chunk bounds, stale and rebuilding members | - |
+| Overwrite | - | generated images (`test:random_writes_match_a_model_and_touch_only_the_data_areas`): RAID 0, 1 and 10 of a complete, clean array with no bitmap or journal, into the data areas only; RAID 1 and 10 are marked dirty (superblocks, all members alike) before the first write and clean after the flush, so a cut is resynchronised by Linux; the kernel's own check finds no mismatch; parity arrays and arrays with a write-intent bitmap stay read only |
 <!-- /capabilities:md-raid -->
 
 ## Licence
