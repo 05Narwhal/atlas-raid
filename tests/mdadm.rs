@@ -93,7 +93,7 @@ fn mdadm_arrays_match_what_mdadm_says() {
             // An ext4 superblock at byte 1024 of the assembled array.
             assert_eq!(&a[1080..1082], &[0x53, 0xEF], "{name}");
         } else {
-            assert_eq!(array.state, State::Unreadable, "{name}");
+            assert_eq!(array.state, State::Degraded, "{name}");
             // This fixture was stopped before mdadm had rebuilt the third member (it records
             // `Recovery Offset : 0`), which must count as not in sync.
             assert_eq!((array.present, array.stale), (2, 1), "{name}");

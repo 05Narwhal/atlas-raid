@@ -33,6 +33,12 @@ pub struct Sb {
     pub level: u32,
     /// Active slots.
     pub raid_disks: u32,
+    /// The layout number.
+    pub layout: u32,
+    /// The chunk size in bytes.
+    pub chunk: u32,
+    /// Shut down cleanly.
+    pub clean: bool,
     /// The member's number.
     pub number: u32,
     /// The member's role table entry.
@@ -68,6 +74,9 @@ impl Sb {
             name: "host:data",
             level: 1,
             raid_disks: 2,
+            layout: 0,
+            chunk: 0,
+            clean: true,
             number: 0,
             role: 0,
             max_dev: 128,
@@ -132,6 +141,12 @@ impl Sb {
         let name = self.name.as_bytes();
         put(0x20, name.get(..name.len().min(31)).unwrap_or_default());
         put(0x48, &self.level.to_le_bytes());
+        put(0x4C, &self.layout.to_le_bytes());
+        put(0x50, &self.data_sectors.to_le_bytes());
+        put(0x58, &(self.chunk / 512).to_le_bytes());
+        if self.clean {
+            put(0xD0, &u64::MAX.to_le_bytes());
+        }
         put(0x5C, &self.raid_disks.to_le_bytes());
         put(0x80, &data_start.to_le_bytes());
         put(0x88, &self.data_sectors.to_le_bytes());
@@ -204,6 +219,9 @@ impl Sb {
         put(992, self.number);
         put(995, u32::from(self.role));
         put(996, 0b110);
+        put(33, u32::from(self.clean));
+        put(64, self.layout);
+        put(65, self.chunk);
         let mut sum = 0u64;
         for (index, word) in words.iter().enumerate() {
             if index != 38 {

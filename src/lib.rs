@@ -43,13 +43,16 @@
 
 mod array;
 mod capabilities;
+mod dirty;
 mod geometry;
+mod gf;
+mod layout;
 mod superblock;
 
 /// Hand-built members, for tests here and in callers.
 #[cfg(any(test, feature = "test-util"))]
 pub mod testing;
 
-pub use array::{Array, State, assemble};
+pub use array::{Array, State, assemble, assemble_writable};
 pub use capabilities::CAPABILITIES;
 pub use superblock::{Level, Member, Role, Uuid, Version, probe};

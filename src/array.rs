@@ -6,9 +6,14 @@
 use std::sync::Arc;
 
 use atlas_fs_core::error::{Error, Result};
-use atlas_fs_core::io::block::{BlockSource, Slice, check_range};
+use atlas_fs_core::io::block::{BlockSource, BlockTarget, Slice, WritableSlice};
 
+use crate::geometry::{Copies, Parity, chunk_ok};
+use crate::layout::{Geometry, Raid, Slot};
 use crate::superblock::{Level, Member, Role, Uuid};
+
+/// How many slots an array may have: what the role table of a 1.x superblock can name.
+const MAX_SLOTS: u32 = 1920;
 
 /// How complete an array is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +40,7 @@ pub struct Array {
     pub slots: u32,
     /// Slots with a usable member.
     pub present: u32,
-    /// Members left out because they missed writes or are being rebuilt.
+    /// Members left out because they missed writes, are being rebuilt or record bad blocks.
     pub stale: u32,
     /// Complete, degraded or unreadable.
     pub state: State,
@@ -45,6 +50,10 @@ pub struct Array {
     pub source: Option<Arc<dyn BlockSource>>,
     /// The indices (into what was passed in) of the members used for reading.
     pub used: Vec<usize>,
+    /// The array as a target: only from [`assemble_writable`], and only when it may be written.
+    pub target: Option<Arc<dyn BlockTarget>>,
+    /// Why it may not be written, when it was assembled writable and may not be.
+    pub why_not_writable: Option<String>,
 }
 
 impl Array {
@@ -67,26 +76,54 @@ impl Array {
     }
 }
 
-/// Assembles the array `members` belong to. The members must all carry the same array identifier
-/// ([`Member::array`]); a different one is refused. The same member seen twice (a disk and an
-/// image of it) counts once. The members with the newest update count decide the array's shape;
-/// ones that are behind, rebuilding or damaged are left out.
+type Input = (Member, Arc<dyn BlockSource>, Option<Arc<dyn BlockTarget>>);
+
+/// Assembles the array `members` belong to, for reading. The members must all carry the same
+/// array identifier ([`Member::array`]); a different one is refused. The same member seen twice
+/// (a disk and an image of it) counts once. The members with the newest update count decide the
+/// array's shape; ones that are behind, rebuilding or damaged are left out.
+///
+/// RAID 0, 1, 4, 5, 6 and 10 are read, with the members that are there: a parity array rebuilds
+/// what one member (two for RAID 6) held, a mirror reads from any copy.
 pub fn assemble(members: &[(Member, Arc<dyn BlockSource>)]) -> Result<Array> {
-    let first = members
+    let inputs: Vec<Input> = members
+        .iter()
+        .map(|(member, source)| (member.clone(), Arc::clone(source), None))
+        .collect();
+    assemble_inner(&inputs)
+}
+
+/// As [`assemble`], with every member open for writing. [`Array::target`] is set only for an
+/// array that may be written: RAID 0, 1 or 10, every member present and in step, shut down
+/// cleanly, with no journal and no bad-block log. [`Array::why_not_writable`] says why not.
+pub fn assemble_writable(members: &[(Member, Arc<dyn BlockTarget>)]) -> Result<Array> {
+    let inputs: Vec<Input> = members
+        .iter()
+        .map(|(member, target)| {
+            let copy: Arc<dyn BlockTarget> = Arc::clone(target);
+            let source: Arc<dyn BlockSource> = copy;
+            (member.clone(), source, Some(Arc::clone(target)))
+        })
+        .collect();
+    assemble_inner(&inputs)
+}
+
+fn assemble_inner(inputs: &[Input]) -> Result<Array> {
+    let first = inputs
         .first()
-        .map(|(member, _)| member)
+        .map(|(member, ..)| member)
         .ok_or_else(|| Error::unsupported("an array with no members"))?;
     let uuid = first.array;
-    if members.iter().any(|(member, _)| member.array != uuid) {
+    if inputs.iter().any(|(member, ..)| member.array != uuid) {
         return Err(Error::unsupported("members of different arrays"));
     }
 
     // The newest intact superblock speaks for the array.
-    let newest = members
+    let newest = inputs
         .iter()
-        .filter(|(member, _)| member.damage.is_none())
-        .max_by_key(|(member, _)| member.events)
-        .map(|(member, _)| member);
+        .filter(|(member, ..)| member.damage.is_none())
+        .max_by_key(|(member, ..)| member.events)
+        .map(|(member, ..)| member);
     let Some(reference) = newest else {
         return Ok(unreadable(
             first,
@@ -103,7 +140,7 @@ pub fn assemble(members: &[(Member, Arc<dyn BlockSource>)]) -> Result<Array> {
     let mut filled: Vec<(u32, usize)> = Vec::new();
     let mut seen: Vec<(Uuid, u32)> = Vec::new();
     let mut stale: u32 = 0;
-    for (index, (member, _)) in members.iter().enumerate() {
+    for (index, (member, ..)) in inputs.iter().enumerate() {
         let Role::Active(slot) = member.role else {
             continue;
         };
@@ -113,8 +150,13 @@ pub fn assemble(members: &[(Member, Arc<dyn BlockSource>)]) -> Result<Array> {
         seen.push(member.identity());
         let same_shape = member.level == reference.level
             && member.raid_disks == slots
-            && member.chunk_bytes == reference.chunk_bytes;
-        if member.events != reference.events || !same_shape || member.recovered_to.is_some() {
+            && member.chunk_bytes == reference.chunk_bytes
+            && member.layout == reference.layout;
+        if member.events != reference.events
+            || !same_shape
+            || member.recovered_to.is_some()
+            || member.bad_blocks
+        {
             stale = stale.saturating_add(1);
             continue;
         }
@@ -124,74 +166,237 @@ pub fn assemble(members: &[(Member, Arc<dyn BlockSource>)]) -> Result<Array> {
     }
     filled.sort_unstable_by_key(|(slot, _)| *slot);
     let present = u32::try_from(filled.len()).unwrap_or(u32::MAX);
+    let no = |why: String| Ok(unreadable(reference, present, stale, why));
 
     if reference.reshaping {
-        return Ok(unreadable(
-            reference,
-            present,
-            stale,
-            "the array is being reshaped".to_owned(),
-        ));
+        return no("the array is being reshaped".to_owned());
     }
-    if reference.level != Level::Raid1 {
-        return Ok(unreadable(
-            reference,
-            present,
-            stale,
-            format!("{} is not read yet", reference.level.label()),
-        ));
+    if reference.unknown_features {
+        return no("its superblock sets a feature this crate does not read".to_owned());
     }
-
-    // Members that record bad blocks are used only when no clean mirror is left.
-    let clean: Vec<usize> = filled
-        .iter()
-        .filter_map(|&(_, index)| members.get(index).map(|(member, _)| (index, member)))
-        .filter(|(_, member)| !member.bad_blocks)
-        .map(|(index, _)| index)
-        .collect();
-    if clean.is_empty() {
-        return Ok(unreadable(
-            reference,
-            present,
-            stale,
-            if filled.is_empty() {
-                "no usable member is present".to_owned()
-            } else {
-                "every member records bad blocks, which are not read yet".to_owned()
-            },
-        ));
+    if slots == 0 || slots > MAX_SLOTS {
+        return no("the number of slots does not make sense".to_owned());
+    }
+    let level = reference.level;
+    let parity_level = matches!(level, Level::Raid4 | Level::Raid5 | Level::Raid6);
+    if !matches!(
+        level,
+        Level::Raid0 | Level::Raid1 | Level::Raid10 | Level::Raid4 | Level::Raid5 | Level::Raid6
+    ) {
+        return no(format!("{} is not read yet", level.label()));
+    }
+    if filled.is_empty() {
+        return no(if stale > 0 {
+            "every member is behind, rebuilding or records bad blocks".to_owned()
+        } else {
+            "no usable member is present".to_owned()
+        });
+    }
+    if parity_level && reference.journal && !reference.clean {
+        return no("it keeps a write journal that has not been replayed".to_owned());
     }
 
-    let mut legs: Vec<Arc<dyn BlockSource>> = Vec::new();
-    let mut size = u64::MAX;
-    for &index in &clean {
-        let Some((member, source)) = members.get(index) else {
+    // The area each member contributes: all its data for RAID 0, the size the array uses for the
+    // rest (the area past it is spare room, or the superblock itself).
+    let dev = reference.used_len;
+    let striped = level == Level::Raid0;
+    let mut sizes: Vec<u64> = Vec::new();
+    let mut sector = 512u32;
+    for &(_, index) in &filled {
+        let Some((member, source, _)) = inputs.get(index) else {
             continue;
         };
-        size = size.min(member.data_len);
-        legs.push(Arc::new(Slice::new(
-            Arc::clone(source),
-            member.data_offset,
-            member.data_len,
-        )?));
+        if !striped && (dev == 0 || dev > member.data_len) {
+            return no("the size the array uses does not fit on a member".to_owned());
+        }
+        sizes.push(member.data_len);
+        sector = sector.max(source.sector_size());
     }
+    let wide = usize::try_from(slots).unwrap_or(0);
+    let chunk = reference.chunk_bytes;
+    let layout_error = || {
+        format!(
+            "{} with layout {} and chunk {} is not one this crate reads",
+            level.label(),
+            reference.layout,
+            chunk
+        )
+    };
+    let geometry = match level {
+        Level::Raid1 => Some(Geometry::Copies(Copies::mirror(wide, dev))),
+        Level::Raid0 => {
+            if present < slots {
+                return no("a member of a RAID 0 is missing".to_owned());
+            }
+            chunk_ok(chunk)
+                .then(|| Copies::stripes(&sizes, chunk, reference.layout))
+                .flatten()
+                .map(Geometry::Copies)
+        }
+        Level::Raid10 => chunk_ok(chunk)
+            .then(|| Copies::raid10(u64::from(slots), chunk, reference.layout, dev))
+            .flatten()
+            .map(Geometry::Copies),
+        _ => {
+            let number = match level {
+                Level::Raid4 => 4,
+                Level::Raid5 => 5,
+                _ => 6,
+            };
+            chunk_ok(chunk)
+                .then(|| Parity::new(number, reference.layout, wide, chunk, dev))
+                .flatten()
+                .map(Geometry::Parity)
+        }
+    };
+    let Some(geometry) = geometry else {
+        return no(layout_error());
+    };
+    if geometry.len() == 0 {
+        return no("the array has no room for data".to_owned());
+    }
+
+    // Is what is there enough to read everything?
+    let missing = slots.saturating_sub(present);
+    let enough = match &geometry {
+        Geometry::Copies(copies) => match level {
+            Level::Raid10 => covers(copies, &filled, u64::from(slots), chunk),
+            _ => true,
+        },
+        Geometry::Parity(_) => missing <= if level == Level::Raid6 { 2 } else { 1 },
+    };
+    if !enough {
+        return no(format!(
+            "{missing} of the members are missing, which loses data"
+        ));
+    }
+    if parity_level && missing > 0 && !reference.clean {
+        return no(
+            "it is degraded and was not shut down cleanly: its parity may not match the data, \
+             so what a missing member held cannot be rebuilt reliably"
+                .to_owned(),
+        );
+    }
+
+    let asked = inputs.iter().any(|(.., target)| target.is_some());
+    let why_not_writable = if asked {
+        write_blocker(
+            inputs, &filled, reference, present, stale, &geometry, sector,
+        )
+    } else {
+        None
+    };
+    let writable = asked && why_not_writable.is_none();
+
+    let mut parts: Vec<Option<Slot>> = Vec::with_capacity(wide);
+    for number in 0..slots {
+        let Some(&(_, index)) = filled.iter().find(|(slot, _)| *slot == number) else {
+            parts.push(None);
+            continue;
+        };
+        let Some((member, source, target)) = inputs.get(index) else {
+            parts.push(None);
+            continue;
+        };
+        let len = if striped { member.data_len } else { dev };
+        let short = || "a member is shorter than its superblock says".to_owned();
+        let Ok(slice) = Slice::new(Arc::clone(source), member.data_offset, len) else {
+            return no(short());
+        };
+        let target: Option<Arc<dyn BlockTarget>> = match target {
+            Some(target) if writable => {
+                match WritableSlice::new(Arc::clone(target), member.data_offset, len) {
+                    Ok(slice) => Some(Arc::new(slice)),
+                    Err(_) => return no(short()),
+                }
+            }
+            _ => None,
+        };
+        parts.push(Some(Slot {
+            source: Arc::new(slice),
+            target,
+        }));
+    }
+    let raid = Arc::new(Raid {
+        geometry,
+        slots: parts,
+        sector,
+        guard: None,
+    });
     let state = if present < slots {
         State::Degraded
     } else {
         State::Complete
     };
+    let source: Arc<dyn BlockSource> = Arc::clone(&raid) as Arc<dyn BlockSource>;
+    let target: Option<Arc<dyn BlockTarget>> =
+        writable.then(|| Arc::clone(&raid) as Arc<dyn BlockTarget>);
     Ok(Array {
         uuid,
         name: reference.name.clone(),
-        level: reference.level,
+        level,
         slots,
         present,
         stale,
         state,
         why_unreadable: None,
-        source: Some(Arc::new(Mirror { legs, len: size })),
-        used: clean,
+        source: Some(source),
+        used: filled.iter().map(|&(_, index)| index).collect(),
+        target,
+        why_not_writable,
     })
+}
+
+/// Whether every chunk of a RAID 10 still has a copy on a member that is there.
+fn covers(copies: &Copies, filled: &[(u32, usize)], disks: u64, chunk: u64) -> bool {
+    (0..disks).all(|number| {
+        let Some(pos) = number.checked_mul(chunk) else {
+            return false;
+        };
+        (0..copies.count()).any(|k| {
+            copies.place(pos, k).is_some_and(|(slot, _)| {
+                u32::try_from(slot).is_ok_and(|slot| filled.iter().any(|(have, _)| *have == slot))
+            })
+        })
+    })
+}
+
+/// What stands in the way of writing the array, if anything. Only copies are written (RAID 0, 1
+/// and 10); parity arrays are read only.
+fn write_blocker(
+    inputs: &[Input],
+    filled: &[(u32, usize)],
+    reference: &Member,
+    present: u32,
+    stale: u32,
+    geometry: &Geometry,
+    sector: u32,
+) -> Option<String> {
+    let reason = |why: &str| Some(why.to_owned());
+    if !matches!(geometry, Geometry::Copies(_)) {
+        return reason("a parity array is read only: writing it would need its parity updated");
+    }
+    if present < reference.raid_disks || stale > 0 {
+        return reason("a member is missing, behind or being rebuilt");
+    }
+    if !reference.clean {
+        return reason("the array was not shut down cleanly");
+    }
+    if reference.journal {
+        return reason("the array keeps a write journal");
+    }
+    let mut same = true;
+    for &(_, index) in filled {
+        let (_, source, target) = inputs.get(index)?;
+        if target.is_none() {
+            return reason("a member is open for reading only");
+        }
+        same &= source.sector_size() == sector;
+    }
+    if !same {
+        return reason("the members' sector sizes differ");
+    }
+    None
 }
 
 fn unreadable(reference: &Member, present: u32, stale: u32, why: String) -> Array {
@@ -206,46 +411,8 @@ fn unreadable(reference: &Member, present: u32, stale: u32, why: String) -> Arra
         why_unreadable: Some(why),
         source: None,
         used: Vec::new(),
-    }
-}
-
-/// RAID 1: any up-to-date member holds everything. A leg that fails to read hands over to the next.
-struct Mirror {
-    legs: Vec<Arc<dyn BlockSource>>,
-    len: u64,
-}
-
-impl BlockSource for Mirror {
-    fn len(&self) -> u64 {
-        self.len
-    }
-
-    fn sector_size(&self) -> u32 {
-        self.legs.first().map_or(512, |leg| leg.sector_size())
-    }
-
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        check_range(offset, buf.len(), self.len)?;
-        let mut last = Error::unsupported("an array with no members");
-        for leg in &self.legs {
-            match leg.read_at(offset, buf) {
-                Ok(()) => return Ok(()),
-                Err(error) => last = error,
-            }
-        }
-        Err(last)
-    }
-
-    fn read_bulk(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        check_range(offset, buf.len(), self.len)?;
-        let mut last = Error::unsupported("an array with no members");
-        for leg in &self.legs {
-            match leg.read_bulk(offset, buf) {
-                Ok(()) => return Ok(()),
-                Err(error) => last = error,
-            }
-        }
-        Err(last)
+        target: None,
+        why_not_writable: None,
     }
 }
 

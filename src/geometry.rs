@@ -69,7 +69,10 @@ impl Copies {
     pub(crate) fn stripes(sizes: &[u64], chunk: u64, layout: u32) -> Option<Self> {
         let usable: Vec<u64> = sizes
             .iter()
-            .map(|size| size.checked_rem(chunk).map(|rest| size.saturating_sub(rest)))
+            .map(|size| {
+                size.checked_rem(chunk)
+                    .map(|rest| size.saturating_sub(rest))
+            })
             .collect::<Option<_>>()?;
         let mut bounds = usable.clone();
         bounds.sort_unstable();
@@ -321,10 +324,6 @@ impl Parity {
     /// Data chunks in each stripe.
     pub(crate) fn data(&self) -> usize {
         self.disks.saturating_sub(if self.two { 2 } else { 1 })
-    }
-
-    pub(crate) fn disks(&self) -> usize {
-        self.disks
     }
 
     pub(crate) fn chunk(&self) -> u64 {

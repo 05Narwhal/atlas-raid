@@ -86,3 +86,91 @@ fn members_of_different_arrays_are_refused() {
     assert!(assemble(&[member(0, |_| {}), other]).is_err());
     assert!(assemble(&[]).is_err());
 }
+
+fn raid5(slot: u32, change: impl FnOnce(&mut Sb)) -> (Member, Arc<dyn BlockSource>) {
+    member(slot, |sb| {
+        sb.level = 5;
+        sb.raid_disks = 3;
+        sb.layout = 2;
+        sb.chunk = 4096;
+        change(sb);
+    })
+}
+
+#[test]
+fn a_hostile_size_chunk_or_layout_is_refused_not_read() {
+    let three = |change: &dyn Fn(&mut Sb)| {
+        assemble(&[
+            raid5(0, |sb| change(sb)),
+            raid5(1, |sb| change(sb)),
+            raid5(2, |sb| change(sb)),
+        ])
+        .unwrap()
+    };
+    assert_eq!(three(&|_| {}).state, State::Complete);
+    // A chunk that is not a power of two, or is absurd, and a layout nobody defined.
+    assert_eq!(three(&|sb| sb.chunk = 4096 * 3).state, State::Unreadable);
+    assert_eq!(three(&|sb| sb.chunk = 0).state, State::Unreadable);
+    assert_eq!(three(&|sb| sb.layout = 77).state, State::Unreadable);
+    // The newest member speaks for the array; the two behind it are left out.
+    let array = assemble(&[
+        raid5(0, |sb| sb.events = 9),
+        raid5(1, |_| {}),
+        raid5(2, |_| {}),
+    ])
+    .unwrap();
+    assert_eq!((array.present, array.stale), (1, 2));
+}
+
+#[test]
+fn a_degraded_parity_array_that_was_not_shut_down_cleanly_is_not_rebuilt() {
+    let lost = |clean: bool| {
+        assemble(&[
+            raid5(0, |sb| sb.clean = clean),
+            raid5(1, |sb| sb.clean = clean),
+        ])
+        .unwrap()
+    };
+    assert_eq!(lost(true).state, State::Degraded);
+    let dirty = lost(false);
+    assert_eq!(dirty.state, State::Unreadable);
+    assert!(
+        dirty
+            .why_unreadable
+            .unwrap()
+            .contains("not shut down cleanly")
+    );
+    // Two of three gone loses data whatever the state.
+    let one = assemble(&[raid5(0, |_| {})]).unwrap();
+    assert_eq!(one.state, State::Unreadable);
+}
+
+#[test]
+fn only_arrays_of_plain_copies_that_are_whole_and_clean_may_be_written() {
+    use atlas_fs_core::io::block::BlockTarget;
+    let pair = |change: &dyn Fn(&mut Sb)| {
+        let members: Vec<(Member, Arc<dyn BlockTarget>)> = (0..2)
+            .map(|slot| {
+                let mut sb = Sb::new(Version::V12);
+                sb.number = slot;
+                sb.role = slot as u16;
+                sb.device = [slot as u8 + 1; 16];
+                change(&mut sb);
+                let source = Arc::new(atlas_fs_core::io::block::MemTarget::new(sb.image()));
+                (
+                    probe(&*source).unwrap().unwrap(),
+                    source as Arc<dyn BlockTarget>,
+                )
+            })
+            .collect();
+        assemble_writable(&members).unwrap()
+    };
+    assert!(pair(&|_| {}).target.is_some());
+    assert!(pair(&|sb| sb.clean = false).target.is_none());
+    assert!(
+        pair(&|sb| sb.clean = false)
+            .why_not_writable
+            .unwrap()
+            .contains("not shut down cleanly")
+    );
+}
