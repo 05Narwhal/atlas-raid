@@ -54,7 +54,7 @@ pub struct Array {
     pub used: Vec<usize>,
     /// The array as a target: only from [`assemble_writable`], and only when it may be written.
     pub target: Option<Arc<dyn BlockTarget>>,
-    /// Why it may not be written, when it was assembled writable and may not be.
+    /// Why it may not be written, however it was assembled; `None` when it could be.
     pub why_not_writable: Option<String>,
 }
 
@@ -97,7 +97,8 @@ pub fn assemble(members: &[(Member, Arc<dyn BlockSource>)]) -> Result<Array> {
 
 /// As [`assemble`], with every member open for writing. [`Array::target`] is set only for an
 /// array that may be written: RAID 0, 1 or 10, every member present and in step, shut down
-/// cleanly, with no journal and no bad-block log. [`Array::why_not_writable`] says why not.
+/// cleanly, with no journal and no bad-block log. [`Array::why_not_writable`] says why not (it
+/// is also set by [`assemble`], so a caller can tell before opening anything for writing).
 pub fn assemble_writable(members: &[(Member, Arc<dyn BlockTarget>)]) -> Result<Array> {
     let inputs: Vec<Input> = members
         .iter()
@@ -281,13 +282,9 @@ fn assemble_inner(inputs: &[Input]) -> Result<Array> {
     }
 
     let asked = inputs.iter().any(|(.., target)| target.is_some());
-    let why_not_writable = if asked {
-        write_blocker(
-            inputs, &filled, reference, present, stale, &geometry, sector,
-        )
-    } else {
-        None
-    };
+    let why_not_writable = write_blocker(
+        inputs, &filled, reference, present, stale, &geometry, sector,
+    );
     let writable = asked && why_not_writable.is_none();
 
     let mut parts: Vec<Option<Slot>> = Vec::with_capacity(wide);
@@ -387,6 +384,7 @@ fn write_blocker(
     geometry: &Geometry,
     sector: u32,
 ) -> Option<String> {
+    let asked = inputs.iter().any(|(.., target)| target.is_some());
     let reason = |why: &str| Some(why.to_owned());
     if !matches!(geometry, Geometry::Copies(_)) {
         return reason("a parity array is read only: writing it would need its parity updated");
@@ -411,7 +409,7 @@ fn write_blocker(
     let mut same = true;
     for &(_, index) in filled {
         let (_, source, target) = inputs.get(index)?;
-        if target.is_none() {
+        if asked && target.is_none() {
             return reason("a member is open for reading only");
         }
         same &= source.sector_size() == sector;
