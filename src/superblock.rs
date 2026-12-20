@@ -23,9 +23,26 @@ const MAX_DEV: u32 = 1920;
 const SB0_LEN: usize = 4096;
 const SB0_BLOCK: u64 = 64 * 1024;
 
+const FEATURE_BITMAP: u32 = 1;
 const FEATURE_RECOVERY_OFFSET: u32 = 2;
 const FEATURE_RESHAPE_ACTIVE: u32 = 4;
 const FEATURE_BAD_BLOCKS: u32 = 8;
+const FEATURE_JOURNAL: u32 = 512;
+const FEATURE_PPL: u32 = 1024;
+const FEATURE_RAID0_LAYOUT: u32 = 4096;
+/// Every feature bit whose meaning is handled; any other means the array is laid out in a way
+/// that would be read wrongly.
+const FEATURES_KNOWN: u32 = FEATURE_BITMAP
+    | FEATURE_RECOVERY_OFFSET
+    | FEATURE_RESHAPE_ACTIVE
+    | FEATURE_BAD_BLOCKS
+    | FEATURE_JOURNAL
+    | FEATURE_PPL
+    | FEATURE_RAID0_LAYOUT;
+
+/// 0.90 state word: the array was shut down cleanly; it carries a write-intent bitmap.
+const SB0_CLEAN: u32 = 1;
+const SB0_BITMAP: u32 = 1 << 8;
 
 const ROLE_SPARE: u16 = 0xFFFF;
 const ROLE_FAULTY: u16 = 0xFFFE;
@@ -164,6 +181,16 @@ pub struct Member {
     pub data_offset: u64,
     /// How much of this member holds array data.
     pub data_len: u64,
+    /// How much of each member the array uses (RAID 1, 4, 5, 6 and 10); 0 when not recorded.
+    pub used_len: u64,
+    /// The array was shut down cleanly: its copies or parity agree with its data.
+    pub clean: bool,
+    /// The array keeps a write-intent bitmap.
+    pub bitmap: bool,
+    /// The array keeps a write journal or a partial parity log.
+    pub journal: bool,
+    /// The superblock sets a feature this crate does not know.
+    pub unknown_features: bool,
     /// A rebuild is under way and this member is complete only up to here.
     pub recovered_to: Option<u64>,
     /// The array is being reshaped: its layout is in two states at once.
@@ -373,6 +400,11 @@ fn parse_v1(block: &[u8], version: Version, offset: u64, len: u64) -> Option<Mem
         events: le64(block, 0xC8)?,
         data_offset,
         data_len,
+        used_len: le64(block, 0x50)?.saturating_mul(SECTOR),
+        clean: le64(block, 0xD0)? == u64::MAX,
+        bitmap: features & FEATURE_BITMAP != 0,
+        journal: features & (FEATURE_JOURNAL | FEATURE_PPL) != 0,
+        unknown_features: features & !FEATURES_KNOWN != 0,
         recovered_to,
         reshaping: features & FEATURE_RESHAPE_ACTIVE != 0,
         bad_blocks: features & FEATURE_BAD_BLOCKS != 0,
@@ -466,6 +498,11 @@ fn parse_v0(block: &[u8], offset: u64, len: u64) -> Option<Member> {
         events: u64::from(w(events_high)?) << 32 | u64::from(w(events_low)?),
         data_offset: 0,
         data_len,
+        used_len: used,
+        clean: w(33)? & SB0_CLEAN != 0,
+        bitmap: w(33)? & SB0_BITMAP != 0,
+        journal: false,
+        unknown_features: false,
         recovered_to: None,
         reshaping: w(1)? == 0 && w(2)? == 91,
         bad_blocks: false,

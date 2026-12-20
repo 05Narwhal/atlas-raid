@@ -43,6 +43,7 @@
 
 mod array;
 mod capabilities;
+mod geometry;
 mod superblock;
 
 /// Hand-built members, for tests here and in callers.
