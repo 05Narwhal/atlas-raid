@@ -143,29 +143,39 @@ fn assemble_inner(inputs: &[Input]) -> Result<Array> {
     let mut filled: Vec<(u32, usize)> = Vec::new();
     let mut seen: Vec<(Uuid, u32)> = Vec::new();
     let mut stale: u32 = 0;
+    let mut twice: u32 = 0;
     for (index, (member, ..)) in inputs.iter().enumerate() {
         let Role::Active(slot) = member.role else {
             continue;
         };
-        if member.damage.is_some() || seen.contains(&member.identity()) {
+        if member.damage.is_some() {
             continue;
         }
-        seen.push(member.identity());
         let same_shape = member.level == reference.level
             && member.raid_disks == slots
             && member.chunk_bytes == reference.chunk_bytes
             && member.layout == reference.layout;
+        // Two halves that ran apart can end on the same update count: each then lists the other
+        // as gone, so a member counts only where the newest superblock lists it.
+        let unlisted = member.identity() != reference.identity()
+            && !reference.peers.contains(&(member.number, slot));
         if member.events != reference.events
             || !same_shape
+            || unlisted
             || member.recovered_to.is_some()
             || member.bad_blocks
         {
             stale = stale.saturating_add(1);
             continue;
         }
-        if !filled.iter().any(|(taken, _)| *taken == slot) {
-            filled.push((slot, index));
+        // A second disk in a place already taken is a copy of a member, and which of the two the
+        // array has been writing to cannot be told.
+        if seen.contains(&member.identity()) || filled.iter().any(|(taken, _)| *taken == slot) {
+            twice = twice.saturating_add(1);
+            continue;
         }
+        seen.push(member.identity());
+        filled.push((slot, index));
     }
     filled.sort_unstable_by_key(|(slot, _)| *slot);
     let present = u32::try_from(filled.len()).unwrap_or(u32::MAX);
@@ -283,7 +293,12 @@ fn assemble_inner(inputs: &[Input]) -> Result<Array> {
 
     let asked = inputs.iter().any(|(.., target)| target.is_some());
     let why_not_writable = write_blocker(
-        inputs, &filled, reference, present, stale, &geometry, sector,
+        inputs,
+        &filled,
+        reference,
+        (present, stale, twice),
+        &geometry,
+        sector,
     );
     let writable = asked && why_not_writable.is_none();
 
@@ -379,8 +394,7 @@ fn write_blocker(
     inputs: &[Input],
     filled: &[(u32, usize)],
     reference: &Member,
-    present: u32,
-    stale: u32,
+    (present, stale, twice): (u32, u32, u32),
     geometry: &Geometry,
     sector: u32,
 ) -> Option<String> {
@@ -392,27 +406,35 @@ fn write_blocker(
     if present < reference.raid_disks || stale > 0 {
         return reason("a member is missing, behind or being rebuilt");
     }
-    if !reference.clean {
-        return reason("the array was not shut down cleanly");
-    }
-    if reference.bitmap {
-        return reason(
-            "the array keeps a write-intent bitmap, which this crate does not keep in step",
-        );
-    }
-    if reference.big_endian {
-        return reason("the superblock was written by a big-endian machine");
-    }
-    if reference.journal {
-        return reason("the array keeps a write journal");
+    if twice > 0 {
+        return reason("two disks claim the same place in the array, as a copy of a member does");
     }
     let mut same = true;
+    let (mut clean, mut bitmap, mut big_endian, mut journal) = (true, false, false, false);
     for &(_, index) in filled {
-        let (_, source, target) = inputs.get(index)?;
+        let (member, source, target) = inputs.get(index)?;
         if asked && target.is_none() {
             return reason("a member is open for reading only");
         }
         same &= source.sector_size() == sector;
+        clean &= member.clean;
+        bitmap |= member.bitmap;
+        big_endian |= member.big_endian;
+        journal |= member.journal;
+    }
+    if !clean {
+        return reason("the array was not shut down cleanly");
+    }
+    if bitmap {
+        return reason(
+            "the array keeps a write-intent bitmap, which this crate does not keep in step",
+        );
+    }
+    if big_endian {
+        return reason("the superblock was written by a big-endian machine");
+    }
+    if journal {
+        return reason("the array keeps a write journal");
     }
     if !same {
         return reason("the members' sector sizes differ");

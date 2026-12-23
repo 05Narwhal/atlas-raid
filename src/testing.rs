@@ -61,6 +61,8 @@ pub struct Sb {
     pub super_sector_offset: u64,
     /// The byte the data area is filled with.
     pub fill: u8,
+    /// Member numbers this superblock lists as failed.
+    pub failed: Vec<u32>,
 }
 
 impl Sb {
@@ -88,6 +90,7 @@ impl Sb {
             corrupt_checksum: false,
             super_sector_offset: 0,
             fill: 0x5A,
+            failed: Vec::new(),
         }
     }
 
@@ -159,6 +162,17 @@ impl Sb {
         put(0xA8, &self.device);
         put(0xC8, &self.events.to_le_bytes());
         put(0xDC, &self.max_dev.to_le_bytes());
+        // The role table: every slot held by the member of the same number, the rest spare.
+        for n in 0..self.max_dev.min(1920) {
+            let role = if self.failed.contains(&n) {
+                0xFFFE
+            } else if n < self.raid_disks {
+                u16::try_from(n).unwrap_or(0xFFFF)
+            } else {
+                0xFFFF
+            };
+            put(256 + n as usize * 2, &role.to_le_bytes());
+        }
         let entry = usize::try_from(self.number)
             .unwrap_or(0)
             .saturating_mul(2)
@@ -191,6 +205,7 @@ impl Sb {
     }
 
     fn write_v0(&self, image: &mut [u8]) {
+        let at_of = |number: u32| 128 + number.min(26) as usize * 32;
         let mut words = [0u32; 1024];
         let mut put = |index: usize, value: u32| {
             if let Some(slot) = words.get_mut(index) {
@@ -216,6 +231,15 @@ impl Sb {
         put(10, self.raid_disks);
         put(39, u32::try_from(self.events & 0xFFFF_FFFF).unwrap_or(0));
         put(40, u32::try_from(self.events >> 32).unwrap_or(0));
+        for n in 0..self.raid_disks.min(27) {
+            let at = 128 + n as usize * 32;
+            put(at, n);
+            put(at + 3, n);
+            put(at + 4, if self.failed.contains(&n) { 1 } else { 0b110 });
+        }
+        put(at_of(self.number), self.number);
+        put(at_of(self.number) + 3, u32::from(self.role));
+        put(at_of(self.number) + 4, 0b110);
         put(992, self.number);
         put(995, u32::from(self.role));
         put(996, 0b110);

@@ -293,13 +293,19 @@ impl BlockTarget for Raid {
         result
     }
 
+    /// Flushes every member, and remembers any failure: a later flush that succeeds does not
+    /// bring back what the failed one lost, so the array stays marked dirty.
     fn flush(&self) -> Result<()> {
+        let mut first = None;
         for slot in self.slots.iter().flatten() {
-            if let Some(target) = &slot.target {
-                target.flush()?;
+            if let Some(target) = &slot.target
+                && let Err(error) = target.flush()
+            {
+                self.failed.store(true, Ordering::Relaxed);
+                first.get_or_insert(error);
             }
         }
-        Ok(())
+        first.map_or(Ok(()), Err)
     }
 }
 

@@ -18,6 +18,9 @@ fn member(slot: u32, change: impl FnOnce(&mut Sb)) -> (Member, Arc<dyn BlockSour
     (probe(&*source).unwrap().unwrap(), source)
 }
 
+/// What a test does to a member before it is built.
+type Change<'a> = &'a dyn Fn(&mut Sb);
+
 fn first_byte(array: &Array) -> u8 {
     let mut byte = [0u8];
     array
@@ -143,6 +146,128 @@ fn a_degraded_parity_array_that_was_not_shut_down_cleanly_is_not_rebuilt() {
     // Two of three gone loses data whatever the state.
     let one = assemble(&[raid5(0, |_| {})]).unwrap();
     assert_eq!(one.state, State::Unreadable);
+}
+
+#[test]
+fn halves_that_ran_apart_to_the_same_count_are_not_both_used() {
+    let array = assemble(&[
+        member(0, |sb| sb.failed = vec![1]),
+        member(1, |sb| sb.failed = vec![0]),
+    ])
+    .unwrap();
+    assert_eq!(
+        (array.state, array.present, array.stale),
+        (State::Degraded, 1, 1)
+    );
+}
+
+#[test]
+fn a_copy_of_a_member_or_an_unclean_one_is_never_written() {
+    use atlas_fs_core::io::block::{BlockTarget, MemTarget};
+    let writable = |members: &[(u32, Change<'_>)]| {
+        let members: Vec<(Member, Arc<dyn BlockTarget>)> = members
+            .iter()
+            .map(|(slot, change)| {
+                let mut sb = Sb::new(Version::V12);
+                sb.number = *slot;
+                sb.role = *slot as u16;
+                sb.device = [*slot as u8 + 1; 16];
+                change(&mut sb);
+                let target = Arc::new(MemTarget::new(sb.image()));
+                (
+                    probe(&*target).unwrap().unwrap(),
+                    target as Arc<dyn BlockTarget>,
+                )
+            })
+            .collect();
+        assemble_writable(&members).unwrap()
+    };
+    let stripes = |sb: &mut Sb| {
+        sb.level = 0;
+        sb.chunk = 4096;
+    };
+    assert!(writable(&[(0, &stripes), (1, &stripes)]).target.is_some());
+    let copied = writable(&[(0, &stripes), (1, &stripes), (1, &stripes)]);
+    assert!(copied.target.is_none());
+    assert!(copied.why_not_writable.unwrap().contains("same place"));
+
+    // An old copy listed first does not push the current member out.
+    let old = |sb: &mut Sb| sb.events = 3;
+    let array = writable(&[(0, &old), (0, &|_| {}), (1, &|_| {})]);
+    assert_eq!((array.present, array.state), (2, State::Complete));
+    assert!(array.target.is_none());
+
+    // Every member must say it was shut down cleanly, not only the newest.
+    let unclean = writable(&[(0, &|sb| sb.clean = false), (1, &|_| {})]);
+    assert!(unclean.target.is_none());
+}
+
+/// A target whose next flush fails when told to.
+struct Flaky {
+    inner: atlas_fs_core::io::block::MemTarget,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl BlockSource for Flaky {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.inner.read_at(offset, buf)
+    }
+}
+
+impl atlas_fs_core::io::block::BlockTarget for Flaky {
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        self.inner.write_at(offset, buf)
+    }
+
+    fn flush(&self) -> Result<()> {
+        if self.fail.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(Error::unsupported("the flush failed"));
+        }
+        self.inner.flush()
+    }
+}
+
+#[test]
+fn a_flush_that_failed_once_leaves_the_array_marked_dirty() {
+    use atlas_fs_core::io::block::{BlockTarget, MemTarget};
+    let targets: Vec<Arc<Flaky>> = (0..2u8)
+        .map(|slot| {
+            let mut sb = Sb::new(Version::V12);
+            sb.number = slot.into();
+            sb.role = slot.into();
+            sb.device = [slot + 1; 16];
+            Arc::new(Flaky {
+                inner: MemTarget::new(sb.image()),
+                fail: false.into(),
+            })
+        })
+        .collect();
+    let members: Vec<(Member, Arc<dyn BlockTarget>)> = targets
+        .iter()
+        .map(|t| {
+            let member = probe(&**t).unwrap().unwrap();
+            (member, Arc::clone(t) as Arc<dyn BlockTarget>)
+        })
+        .collect();
+    let array = assemble_writable(&members).unwrap();
+    let target = array.target.clone().unwrap();
+    target.write_at(0, &[1; 512]).unwrap();
+    targets[1]
+        .fail
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(target.flush().is_err());
+    drop((target, array));
+    for t in &targets {
+        assert!(!probe(&**t).unwrap().unwrap().clean);
+    }
 }
 
 #[test]

@@ -22,6 +22,8 @@ const SB1_FIXED: usize = 256;
 const MAX_DEV: u32 = 1920;
 const SB0_LEN: usize = 4096;
 const SB0_BLOCK: u64 = 64 * 1024;
+/// The entries of the 0.90 member table.
+const SB0_DISKS: u32 = 27;
 
 const FEATURE_BITMAP: u32 = 1;
 const FEATURE_RECOVERY_OFFSET: u32 = 2;
@@ -171,6 +173,8 @@ pub struct Member {
     pub raid_disks: u32,
     /// The member's slot number in the superblock's table.
     pub number: u32,
+    /// The members this superblock lists as holding data, as (number, slot).
+    pub(crate) peers: Vec<(u32, u32)>,
     /// What it does.
     pub role: Role,
     /// Where the superblock is on the member, in bytes.
@@ -339,6 +343,7 @@ fn parse_v1(block: &[u8], version: Version, offset: u64, len: u64) -> Option<Mem
 
     let mut damage = None;
     let mut role = Role::Spare;
+    let mut peers = Vec::new();
     if max_dev > MAX_DEV {
         damage = Some("the device table is larger than a superblock can hold");
     } else {
@@ -346,6 +351,16 @@ fn parse_v1(block: &[u8], version: Version, offset: u64, len: u64) -> Option<Mem
             .ok()?
             .checked_mul(2)?
             .checked_add(SB1_FIXED)?;
+        for n in 0..max_dev {
+            let at = usize::try_from(n).ok()?.checked_mul(2)?;
+            let at = at.checked_add(SB1_FIXED)?;
+            if let Some(pair) = block.get(at..at.checked_add(2)?) {
+                let slot = u16::from_le_bytes(pair.try_into().ok()?);
+                if slot < ROLE_JOURNAL && u32::from(slot) < raid_disks {
+                    peers.push((n, u32::from(slot)));
+                }
+            }
+        }
         match checksum_v1(block, size) {
             Some(sum) if sum == le32(block, 0xD8)? => {}
             _ => damage = Some("the superblock checksum does not match"),
@@ -397,6 +412,7 @@ fn parse_v1(block: &[u8], version: Version, offset: u64, len: u64) -> Option<Mem
         chunk_bytes: u64::from(le32(block, 0x58)?).saturating_mul(SECTOR),
         raid_disks,
         number,
+        peers,
         role,
         super_offset: offset,
         events: le64(block, 0xC8)?,
@@ -460,6 +476,15 @@ fn parse_v0(block: &[u8], offset: u64, len: u64) -> Option<Member> {
     } else {
         Role::Spare
     };
+    // The table of all members, 27 entries of 32 words from word 128.
+    let mut peers = Vec::new();
+    for n in 0..SB0_DISKS {
+        let at = usize::try_from(n).ok()?.checked_mul(32)?.checked_add(128)?;
+        let state = w(at.checked_add(4)?)?;
+        if state & 1 == 0 && state & 0b110 == 0b110 {
+            peers.push((n, w(at.checked_add(3)?)?));
+        }
+    }
     let mut damage = None;
     if checksum_v0(block, big)? != w(38)? {
         damage = Some("the superblock checksum does not match");
@@ -496,6 +521,7 @@ fn parse_v0(block: &[u8], offset: u64, len: u64) -> Option<Member> {
         chunk_bytes: u64::from(w(65)?),
         raid_disks,
         number,
+        peers,
         role,
         super_offset: offset,
         events: u64::from(w(events_high)?) << 32 | u64::from(w(events_low)?),

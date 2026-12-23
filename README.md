@@ -12,7 +12,8 @@ parity or read from its copy); writes RAID 0, 1 and 10 through to the members.
   ones, and says what is missing. Every layout `mdadm` makes is read, complete or degraded (one
   member gone, two for RAID 6 and 10); an array that cannot be read says why.
 - `assemble_writable` is the same with the members open for writing. `Array::target` is set
-  only for a complete, cleanly shut down RAID 0, 1 or 10 with no write-intent bitmap or journal.
+  only for a complete, cleanly shut down RAID 0, 1 or 10 with no write-intent bitmap or journal
+  and no second disk claiming a member's place.
   RAID 1 and 10 are marked dirty in every member's superblock before the first write and clean
   after the flush (dropping the last handle), so a power cut leaves an array Linux resynchronises
   rather than copies that differ in silence.

@@ -6,3 +6,7 @@
 - Reading RAID 0, 1, 4, 5, 6 and 10 with every layout `mdadm` makes, a missing member rebuilt
   from parity (two for RAID 6) or read from its copy.
 - Writing RAID 0, 1 and 10; RAID 1 and 10 are marked dirty while written.
+- Nothing is written when two disks claim the same place (a copy of a member), or when any member
+  says the array was not shut down cleanly. A failed flush leaves the array marked dirty.
+- A member the newest superblock does not list in its place counts as behind, so two halves that
+  ran apart are not used together.
