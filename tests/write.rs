@@ -67,6 +67,42 @@ impl Rng {
     }
 }
 
+/// Where a member's bitmap header is, when it keeps one.
+fn bitmap_at(image: &[u8]) -> Option<usize> {
+    (0..image.len())
+        .step_by(512)
+        .find(|&at| image[at..].starts_with(b"bitm"))
+}
+
+/// The bitmap's events, events-cleared and bits.
+fn bitmap(image: &[u8]) -> Option<(u64, u64, Vec<u8>)> {
+    let at = bitmap_at(image)?;
+    let word = |o: usize| u64::from_le_bytes(image[at + o..at + o + 8].try_into().unwrap());
+    let chunk = u64::from(u32::from_le_bytes(
+        image[at + 52..at + 56].try_into().unwrap(),
+    ));
+    let bits = (word(40) * 512).div_ceil(chunk);
+    let mut bytes = image[at + 256..at + 256 + usize::try_from(bits.div_ceil(8)).unwrap()].to_vec();
+    // The bits past the last chunk mean nothing.
+    if bits % 8 != 0 {
+        *bytes.last_mut().unwrap() &= (1u8 << (bits % 8)) - 1;
+    }
+    Some((word(24), word(32), bytes))
+}
+
+/// Every chunk marked.
+fn all_set(image: &[u8]) -> bool {
+    bitmap(image).is_none_or(|(.., bytes)| {
+        let at = bitmap_at(image).unwrap();
+        let sectors = u64::from_le_bytes(image[at + 40..at + 48].try_into().unwrap());
+        let chunk = u64::from(u32::from_le_bytes(
+            image[at + 52..at + 56].try_into().unwrap(),
+        ));
+        let ones: u32 = bytes.iter().map(|b| b.count_ones()).sum();
+        u64::from(ones) == (sectors * 512).div_ceil(chunk)
+    })
+}
+
 /// The bytes of each member that are not array data: its data area is `[start, start + len)`.
 fn outside(member: &Member, size: u64) -> Vec<std::ops::Range<usize>> {
     let start = usize::try_from(member.data_offset).unwrap();
@@ -76,7 +112,7 @@ fn outside(member: &Member, size: u64) -> Vec<std::ops::Range<usize>> {
 
 const WRITABLE: &[&str] = &[
     "r1v12w", "r1v090w", "r10n2x2", "r10n2x4", "r10n3x4", "r10f2x3", "r10o2x3", "r10v090", "r0alt",
-    "r0eq",
+    "r0eq", "r1bm12", "r1bm10", "r1bm11", "r1bm090", "r10bm",
 ];
 
 #[test]
@@ -113,6 +149,10 @@ fn random_writes_match_a_model_and_touch_only_the_data_areas() {
                     .collect();
                 assert!(now.iter().all(|m| !m.clean), "{name}");
                 assert!(now.iter().all(|m| m.events == events[0] + 1), "{name}");
+                for t in &raw {
+                    let image = t.snapshot();
+                    assert!(all_set(&image), "{name}: bits while writing");
+                }
             }
         }
         assert_eq!(read_all(&*target), model, "{name}");
@@ -155,6 +195,8 @@ fn random_writes_match_a_model_and_touch_only_the_data_areas() {
             } else {
                 set[index].0.used_len
             };
+            // Found once: the scan is as long as the image.
+            let bits_at = bitmap_at(old);
             for range in outside(member, used) {
                 let end = range.end.min(now.len());
                 let (a, b) = (&now[range.start..end], &old[range.start..end]);
@@ -162,12 +204,19 @@ fn random_writes_match_a_model_and_touch_only_the_data_areas() {
                 let super_end = super_at + 4096;
                 for (i, (x, y)) in a.iter().zip(b).enumerate() {
                     let at = range.start + i;
-                    let in_super = at >= super_at && at < super_end;
+                    let in_super = (at >= super_at && at < super_end)
+                        || bits_at.is_some_and(|b| at >= b && at < b + 4096);
                     assert!(
                         x == y || in_super,
                         "{name} member {index}: byte {at} changed"
                     );
                 }
+            }
+        }
+        for ((bytes, member), old) in raw.iter().zip(&after).zip(&before) {
+            if let Some((events, cleared, bits)) = bitmap(&bytes.snapshot()) {
+                assert_eq!((events, cleared), (member.events, member.events), "{name}");
+                assert_eq!(bits, bitmap(old).unwrap().2, "{name}: bits after close");
             }
         }
         // The two clean states differ from the start only in the update counter.
@@ -202,8 +251,6 @@ fn arrays_that_may_not_be_written_say_why() {
         return;
     }
     for (name, why) in [
-        ("r1bm12", "write-intent bitmap"),
-        ("r1bm10", "write-intent bitmap"),
         ("r5ls", "parity array"),
         ("r6ls", "parity array"),
         ("r4", "parity array"),
@@ -260,7 +307,9 @@ fn a_power_cut_leaves_differing_copies_only_in_an_array_marked_dirty() {
         return;
     }
     let mut differing = 0u32;
-    for name in ["r1v12w", "r1v090w", "r10n2x4", "r10f2x3"] {
+    for name in [
+        "r1v12w", "r1v090w", "r10n2x4", "r10f2x3", "r1bm12", "r1bm090", "r10bm",
+    ] {
         let before = images(name);
         let run = |limit: u64| {
             let seen = Arc::new(AtomicU64::new(0));
@@ -321,6 +370,10 @@ fn a_power_cut_leaves_differing_copies_only_in_an_array_marked_dirty() {
             if !agree {
                 differing += 1;
                 assert!(
+                    gates.iter().all(|g| all_set(&g.inner.snapshot())),
+                    "{name}: cut after {limit} of {total} writes leaves differing copies a bitmap does not cover"
+                );
+                assert!(
                     !(alike && state[0].1),
                     "{name}: cut after {limit} of {total} writes leaves differing copies in an array marked clean"
                 );
@@ -370,6 +423,32 @@ fn copies_agree(gates: &[Arc<Gate>]) -> bool {
 /// to check afterwards (`tools/check-md-write.sh` of the Disk Atlas repository): `<name>` is
 /// closed properly, `<name>-crash` is abandoned with its superblocks still dirty. Each gets
 /// `<name>.model`, the array's bytes as they must read.
+/// Overwrites 4 KiB of one member where the array does not read from, so the copies differ and
+/// the one Linux resynchronises from is still right.
+fn damage_a_later_copy(
+    targets: &[Arc<dyn BlockTarget>],
+    array: &dyn BlockTarget,
+    model: &[u8],
+) -> bool {
+    for target in targets.iter().rev() {
+        let member = probe(&**target).unwrap().unwrap();
+        for n in 0..64 {
+            let at = member.data_offset + (16 + n) * 65536;
+            let mut old = vec![0u8; 4096];
+            if at + 4096 > target.len() || target.read_at(at, &mut old).is_err() {
+                break;
+            }
+            let new: Vec<u8> = old.iter().map(|byte| !byte).collect();
+            target.write_at(at, &new).unwrap();
+            if read_all(array) == model {
+                return true;
+            }
+            target.write_at(at, &old).unwrap();
+        }
+    }
+    false
+}
+
 #[test]
 fn images_written_through_the_layer_for_the_kernel_to_check() {
     use atlas_fs_core::io::file::FileTarget;
@@ -413,6 +492,14 @@ fn images_written_through_the_layer_for_the_kernel_to_check() {
             )
             .unwrap();
             if crash {
+                // A write that reached only the first copy: Linux must find and repair it, which
+                // with a bitmap it does only where a bit is set.
+                if probe(&*targets[0]).unwrap().unwrap().level != atlas_raid::Level::Raid0 {
+                    assert!(
+                        damage_a_later_copy(&targets, &*target, &model),
+                        "{label}: no block that is only a later copy"
+                    );
+                }
                 // As if the program were killed here: nothing runs on the way out.
                 std::mem::forget(target);
                 std::mem::forget(array);

@@ -42,6 +42,7 @@
 )]
 
 mod array;
+mod bitmap;
 mod capabilities;
 mod dirty;
 mod geometry;

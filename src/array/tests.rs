@@ -202,6 +202,109 @@ fn a_copy_of_a_member_or_an_unclean_one_is_never_written() {
     assert!(unclean.target.is_none());
 }
 
+/// The 512 bytes at the bitmap header of a member built by [`Sb`].
+fn bitmap_of(target: &dyn BlockSource) -> (usize, Vec<u8>) {
+    let mut image = vec![0u8; usize::try_from(target.len()).unwrap()];
+    target.read_at(0, &mut image).unwrap();
+    let at = image.windows(4).position(|w| w == b"bitm").unwrap();
+    (at, image[at..at + 512].to_vec())
+}
+
+fn mirror(
+    version: Version,
+    change: &dyn Fn(&mut Sb),
+    patch: &dyn Fn(&mut Vec<u8>),
+) -> (Vec<Arc<atlas_fs_core::io::block::MemTarget>>, Array) {
+    use atlas_fs_core::io::block::{BlockTarget, MemTarget};
+    let targets: Vec<Arc<MemTarget>> = (0..2u8)
+        .map(|slot| {
+            let mut sb = Sb::new(version);
+            sb.number = slot.into();
+            sb.role = slot.into();
+            sb.device = [slot + 1; 16];
+            sb.data_sectors = 128;
+            sb.bitmap = Some(if version == Version::V10 { -16 } else { 8 });
+            change(&mut sb);
+            let mut image = sb.image();
+            patch(&mut image);
+            Arc::new(MemTarget::new(image))
+        })
+        .collect();
+    let members: Vec<(Member, Arc<dyn BlockTarget>)> = targets
+        .iter()
+        .map(|t| {
+            let member = probe(&**t).unwrap().unwrap();
+            (member, Arc::clone(t) as Arc<dyn BlockTarget>)
+        })
+        .collect();
+    let array = assemble_writable(&members).unwrap();
+    (targets, array)
+}
+
+#[test]
+fn a_bitmap_has_every_bit_set_while_written_and_gets_its_own_back() {
+    for version in [Version::V090, Version::V10, Version::V11, Version::V12] {
+        let (targets, array) = mirror(version, &|_| {}, &|_| {});
+        let target = array.target.clone().unwrap_or_else(|| {
+            panic!("{version:?}: {:?}", array.why_not_writable);
+        });
+        let before: Vec<Vec<u8>> = targets.iter().map(|t| bitmap_of(&**t).1).collect();
+        target.write_at(0, &[9; 1024]).unwrap();
+        let events = probe(&*targets[0]).unwrap().unwrap().events;
+        for t in &targets {
+            // 64 KiB in 4 KiB chunks: 16 bits.
+            let head = bitmap_of(&**t).1;
+            assert_eq!(head[256..258], [0xFF; 2], "{version:?}");
+            assert_eq!(head[258], 0, "{version:?}");
+            assert_eq!(head[24..32], events.to_le_bytes(), "{version:?}");
+        }
+        drop((target, array));
+        for (t, before) in targets.iter().zip(&before) {
+            let now = probe(&**t).unwrap().unwrap();
+            assert!(now.clean && now.damage.is_none(), "{version:?}");
+            let head = bitmap_of(&**t).1;
+            assert_eq!(head[256..], before[256..], "{version:?}");
+            assert_eq!(head[24..32], now.events.to_le_bytes(), "{version:?}");
+            assert_eq!(head[32..40], now.events.to_le_bytes(), "{version:?}");
+        }
+    }
+}
+
+#[test]
+fn a_bitmap_that_cannot_be_kept_in_step_leaves_the_array_read_only() {
+    let header = |field: usize, value: &'static [u8]| {
+        move |image: &mut Vec<u8>| {
+            let at = image.windows(4).position(|w| w == b"bitm").unwrap();
+            image[at + field..at + field + value.len()].copy_from_slice(value);
+        }
+    };
+    for (what, field, value) in [
+        ("magic", 0, &[0u8; 4][..]),
+        ("version", 4, &[5, 0, 0, 0]),
+        ("uuid", 8, &[0; 16]),
+        ("events", 24, &[1, 0, 0, 0, 0, 0, 0, 0]),
+        ("short", 40, &[1, 0, 0, 0, 0, 0, 0, 0]),
+        ("huge", 40, &[0xFF; 8]),
+        ("state", 48, &[2, 0, 0, 0]),
+        ("chunk", 52, &[0; 4]),
+        ("odd chunk", 52, &[1, 2, 0, 0]),
+        ("cluster", 68, &[4, 0, 0, 0]),
+    ] {
+        let (targets, array) = mirror(Version::V12, &|_| {}, &header(field, value));
+        let before: Vec<Vec<u8>> = targets.iter().map(|t| t.snapshot()).collect();
+        assert!(array.target.is_none(), "{what}");
+        let why = array.why_not_writable.expect(what);
+        assert!(why.contains("write-intent bitmap"), "{what}: {why}");
+        assert!(array.source.is_some(), "{what}: still read");
+        assert!(targets.iter().zip(&before).all(|(t, b)| t.snapshot() == *b));
+    }
+    // A bitmap in the data, on the superblock, or nowhere on the member.
+    for sectors in [56, 1, i32::MAX, i32::MIN] {
+        let (_, array) = mirror(Version::V12, &|sb| sb.bitmap = Some(sectors), &|_| {});
+        assert!(array.target.is_none(), "{sectors}");
+    }
+}
+
 /// A target whose next flush fails when told to.
 struct Flaky {
     inner: atlas_fs_core::io::block::MemTarget,

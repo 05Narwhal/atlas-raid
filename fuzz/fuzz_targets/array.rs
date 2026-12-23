@@ -33,7 +33,11 @@ fuzz_target!(|input: &[u8]| {
         _ => u32::from_le_bytes(take::<4>(&mut data)),
     };
     let layout = u32::from_le_bytes(take::<4>(&mut data));
-    let layout = if flags & 1 == 0 { layout & 0x1_01FF } else { layout };
+    let layout = if flags & 1 == 0 {
+        layout & 0x1_01FF
+    } else {
+        layout
+    };
     let chunk = [0, 4096, 8192, 65536, 12288][usize::from(flags >> 4) % 5];
     let chunk = if flags & 2 != 0 {
         u32::from_le_bytes(take::<4>(&mut data))
@@ -43,6 +47,8 @@ fuzz_target!(|input: &[u8]| {
     let disks = u32::from(count % 9) + u32::from(flags >> 7);
     let sectors = u64::from(u16::from_le_bytes(take::<2>(&mut data)) % 300);
     let version = [Version::V090, Version::V10, Version::V11, Version::V12][usize::from(kind >> 6)];
+    let [bitmap_at] = take::<1>(&mut data);
+    let patch = take::<4>(&mut data);
     let mut targets: Vec<(atlas_raid::Member, Arc<dyn BlockTarget>)> = Vec::new();
     for slot in 0..disks.min(8) {
         if missing & (1 << slot) != 0 {
@@ -58,8 +64,27 @@ fuzz_target!(|input: &[u8]| {
         sb.device = [slot as u8 + 1; 16];
         sb.data_sectors = sectors;
         sb.clean = flags & 4 == 0;
-        sb.fill = data.get(usize::try_from(slot).unwrap_or(0)).copied().unwrap_or(0);
-        let target: Arc<dyn BlockTarget> = Arc::new(MemTarget::new(sb.image()));
+        sb.fill = data
+            .get(usize::try_from(slot).unwrap_or(0))
+            .copied()
+            .unwrap_or(0);
+        // A write-intent bitmap, at a hostile place and with hostile header fields.
+        sb.bitmap = (flags & 8 != 0).then(|| match bitmap_at {
+            0..=199 => [8, -16, 1, 56, -8][usize::from(bitmap_at % 5)],
+            _ => i32::from_le_bytes([patch[0], patch[1], patch[2], patch[3]]),
+        });
+        let mut image = sb.image();
+        // The header starts a sector: scanning every byte made the fuzzer 17 times slower.
+        let head = (0..image.len())
+            .step_by(512)
+            .find(|&at| image[at..].starts_with(b"bitm"));
+        if let Some(head) = head {
+            let at = head + usize::from(patch[0]) % 72;
+            if let Some(slot) = image.get_mut(at..at + 3) {
+                slot.copy_from_slice(&patch[1..4]);
+            }
+        }
+        let target: Arc<dyn BlockTarget> = Arc::new(MemTarget::new(image));
         if let Ok(Some(member)) = probe(&*target) {
             targets.push((member, target));
         }
@@ -76,7 +101,14 @@ fuzz_target!(|input: &[u8]| {
     {
         let len = source.len();
         let mut buf = vec![0u8; 9000];
-        for at in [0, 1, 4095, 4096, len.saturating_sub(9000), len.saturating_sub(1)] {
+        for at in [
+            0,
+            1,
+            4095,
+            4096,
+            len.saturating_sub(9000),
+            len.saturating_sub(1),
+        ] {
             let _ = source.read_at(at, &mut buf);
         }
     }
@@ -85,7 +117,13 @@ fuzz_target!(|input: &[u8]| {
     {
         let len = target.len();
         let blob = [0xA5u8; 6000];
-        for at in [0, 4090, len / 2, len.saturating_sub(6000), len.saturating_sub(5)] {
+        for at in [
+            0,
+            4090,
+            len / 2,
+            len.saturating_sub(6000),
+            len.saturating_sub(5),
+        ] {
             let _ = target.write_at(at, &blob);
         }
         let _ = target.flush();

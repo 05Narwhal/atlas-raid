@@ -9,7 +9,8 @@ use std::sync::atomic::AtomicBool;
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::io::block::{BlockSource, BlockTarget, Slice, WritableSlice};
 
-use crate::dirty::{Guard, Superblocks};
+use crate::bitmap::{self, Bitmap};
+use crate::dirty::{Guard, Marked, Superblocks};
 use crate::geometry::{Copies, Parity, chunk_ok};
 use crate::layout::{Geometry, Raid, Slot};
 use crate::superblock::{Level, Member, Role, Uuid};
@@ -292,7 +293,7 @@ fn assemble_inner(inputs: &[Input]) -> Result<Array> {
     }
 
     let asked = inputs.iter().any(|(.., target)| target.is_some());
-    let why_not_writable = write_blocker(
+    let blocked = write_blocker(
         inputs,
         &filled,
         reference,
@@ -300,6 +301,10 @@ fn assemble_inner(inputs: &[Input]) -> Result<Array> {
         &geometry,
         sector,
     );
+    let (mut bitmaps, why_not_writable) = match blocked {
+        Ok(bitmaps) => (bitmaps, None),
+        Err(why) => (Vec::new(), Some(why)),
+    };
     let writable = asked && why_not_writable.is_none();
 
     let mut parts: Vec<Option<Slot>> = Vec::with_capacity(wide);
@@ -336,9 +341,14 @@ fn assemble_inner(inputs: &[Input]) -> Result<Array> {
     let guard: Option<Arc<dyn Guard>> = (writable && level != Level::Raid0).then(|| {
         let all = filled
             .iter()
-            .filter_map(|&(_, index)| {
+            .enumerate()
+            .filter_map(|(place, &(_, index))| {
                 let (member, _, target) = inputs.get(index)?;
-                Some((member.clone(), Arc::clone(target.as_ref()?)))
+                Some(Marked {
+                    member: member.clone(),
+                    target: Arc::clone(target.as_ref()?),
+                    bitmap: bitmaps.get_mut(place).and_then(Option::take),
+                })
             })
             .collect();
         Arc::new(Superblocks::new(all)) as Arc<dyn Guard>
@@ -397,9 +407,9 @@ fn write_blocker(
     (present, stale, twice): (u32, u32, u32),
     geometry: &Geometry,
     sector: u32,
-) -> Option<String> {
+) -> std::result::Result<Vec<Option<Bitmap>>, String> {
     let asked = inputs.iter().any(|(.., target)| target.is_some());
-    let reason = |why: &str| Some(why.to_owned());
+    let reason = |why: &str| Err(why.to_owned());
     if !matches!(geometry, Geometry::Copies(_)) {
         return reason("a parity array is read only: writing it would need its parity updated");
     }
@@ -410,25 +420,21 @@ fn write_blocker(
         return reason("two disks claim the same place in the array, as a copy of a member does");
     }
     let mut same = true;
-    let (mut clean, mut bitmap, mut big_endian, mut journal) = (true, false, false, false);
+    let (mut clean, mut big_endian, mut journal) = (true, false, false);
     for &(_, index) in filled {
-        let (member, source, target) = inputs.get(index)?;
+        let Some((member, source, target)) = inputs.get(index) else {
+            return reason("a member is missing, behind or being rebuilt");
+        };
         if asked && target.is_none() {
             return reason("a member is open for reading only");
         }
         same &= source.sector_size() == sector;
         clean &= member.clean;
-        bitmap |= member.bitmap;
         big_endian |= member.big_endian;
         journal |= member.journal;
     }
     if !clean {
         return reason("the array was not shut down cleanly");
-    }
-    if bitmap {
-        return reason(
-            "the array keeps a write-intent bitmap, which this crate does not keep in step",
-        );
     }
     if big_endian {
         return reason("the superblock was written by a big-endian machine");
@@ -439,7 +445,33 @@ fn write_blocker(
     if !same {
         return reason("the members' sector sizes differ");
     }
-    None
+    // What a bit of the bitmap stands for: the array for RAID 10, one member for a mirror.
+    let covered = match reference.level {
+        Level::Raid10 => geometry.len(),
+        _ => reference.used_len,
+    };
+    let mut bitmaps = Vec::new();
+    for &(_, index) in filled {
+        let Some((member, source, _)) = inputs.get(index) else {
+            return reason("a member is missing, behind or being rebuilt");
+        };
+        if !member.bitmap {
+            bitmaps.push(None);
+            continue;
+        }
+        if member.level == Level::Raid0 {
+            return reason("a RAID 0 with a write-intent bitmap makes no sense");
+        }
+        match bitmap::locate(member, &**source, covered, reference.used_len) {
+            Ok(found) => bitmaps.push(Some(found)),
+            Err(why) => {
+                return Err(format!(
+                    "its write-intent bitmap cannot be kept in step: {why}"
+                ));
+            }
+        }
+    }
+    Ok(bitmaps)
 }
 
 fn unreadable(reference: &Member, present: u32, stale: u32, why: String) -> Array {

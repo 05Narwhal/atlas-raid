@@ -191,6 +191,8 @@ pub struct Member {
     pub clean: bool,
     /// The array keeps a write-intent bitmap.
     pub bitmap: bool,
+    /// Where this member's copy of the bitmap starts, in bytes.
+    pub(crate) bitmap_at: Option<u64>,
     /// The array keeps a write journal or a partial parity log.
     pub journal: bool,
     /// The superblock sets a feature this crate does not know.
@@ -421,6 +423,11 @@ fn parse_v1(block: &[u8], version: Version, offset: u64, len: u64) -> Option<Mem
         used_len: le64(block, 0x50)?.saturating_mul(SECTOR),
         clean: le64(block, 0xD0)? == u64::MAX,
         bitmap: features & FEATURE_BITMAP != 0,
+        // A signed count of sectors from the superblock.
+        bitmap_at: le32(block, 0x60)
+            .filter(|_| features & FEATURE_BITMAP != 0)
+            .and_then(|at| i64::from(at.cast_signed()).checked_mul(SECTOR.cast_signed()))
+            .and_then(|at| offset.checked_add_signed(at)),
         journal: features & (FEATURE_JOURNAL | FEATURE_PPL) != 0,
         unknown_features: features & !FEATURES_KNOWN != 0,
         big_endian: false,
@@ -511,6 +518,7 @@ fn parse_v0(block: &[u8], offset: u64, len: u64) -> Option<Member> {
         *chunk = w(index)?.to_be_bytes();
     }
     let (events_low, events_high) = if big { (40, 39) } else { (39, 40) };
+    let state_word = w(33)?;
     Some(Member {
         version: Version::V090,
         array: Uuid(uuid),
@@ -530,6 +538,10 @@ fn parse_v0(block: &[u8], offset: u64, len: u64) -> Option<Member> {
         used_len: used,
         clean: w(33)? & SB0_CLEAN != 0,
         bitmap: w(33)? & SB0_BITMAP != 0,
+        // Right after the superblock.
+        bitmap_at: offset
+            .checked_add(SB0_LEN as u64)
+            .filter(|_| state_word & SB0_BITMAP != 0),
         journal: false,
         unknown_features: false,
         big_endian: big,
@@ -538,6 +550,15 @@ fn parse_v0(block: &[u8], offset: u64, len: u64) -> Option<Member> {
         bad_blocks: false,
         damage,
     })
+}
+
+/// The update counter `block` records.
+pub(crate) fn events_of(version: Version, block: &[u8]) -> Option<u64> {
+    if version == Version::V090 {
+        Some(u64::from(word(block, 40, false)?) << 32 | u64::from(word(block, 39, false)?))
+    } else {
+        le64(block, 0xC8)
+    }
 }
 
 /// How many bytes of a superblock `read_len` bytes of which were read are worth reading and

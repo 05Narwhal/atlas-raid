@@ -63,6 +63,9 @@ pub struct Sb {
     pub fill: u8,
     /// Member numbers this superblock lists as failed.
     pub failed: Vec<u32>,
+    /// Keep a write-intent bitmap this many sectors from the superblock (1.x; 0.90 keeps it
+    /// right after), covering the data area in 4 KiB chunks.
+    pub bitmap: Option<i32>,
 }
 
 impl Sb {
@@ -91,6 +94,7 @@ impl Sb {
             super_sector_offset: 0,
             fill: 0x5A,
             failed: Vec::new(),
+            bitmap: None,
         }
     }
 
@@ -112,7 +116,47 @@ impl Sb {
             Version::V090 => self.write_v0(&mut image),
             _ => self.write_v1(&mut image, data_start),
         }
+        self.write_bitmap(&mut image);
         image
+    }
+
+    fn write_bitmap(&self, image: &mut [u8]) {
+        let Some(sectors) = self.bitmap else { return };
+        let size = i64::try_from(SIZE).unwrap_or(0);
+        let superblock = match self.version {
+            Version::V090 => (size & !0xFFFF) - 65536,
+            Version::V11 => 0,
+            Version::V12 => 4096,
+            Version::V10 => ((size / 512 - 16) & !7) * 512,
+        };
+        let at = if self.version == Version::V090 {
+            superblock + 4096
+        } else {
+            superblock + i64::from(sectors) * 512
+        };
+        let mut block = vec![0u8; 512];
+        let mut put = |at: usize, bytes: &[u8]| {
+            if let Some(slot) = block.get_mut(at..at.saturating_add(bytes.len())) {
+                slot.copy_from_slice(bytes);
+            }
+        };
+        put(0, &0x6D74_6962u32.to_le_bytes());
+        put(4, &4u32.to_le_bytes());
+        let mut uuid = self.array;
+        if self.version == Version::V090 {
+            for word in uuid.as_chunks_mut::<4>().0 {
+                word.reverse();
+            }
+        }
+        put(8, &uuid);
+        put(24, &self.events.to_le_bytes());
+        put(32, &self.events.saturating_sub(1).to_le_bytes());
+        put(40, &self.data_sectors.to_le_bytes());
+        put(52, &4096u32.to_le_bytes());
+        let at = usize::try_from(at).unwrap_or(usize::MAX);
+        if let Some(slot) = image.get_mut(at..at.saturating_add(512)) {
+            slot.copy_from_slice(&block);
+        }
     }
 
     fn write_v1(&self, image: &mut [u8], data_start: u64) {
@@ -130,6 +174,10 @@ impl Sb {
         put(0, &0xA92B_4EFCu32.to_le_bytes());
         put(4, &1u32.to_le_bytes());
         let mut features = 0u32;
+        if let Some(at) = self.bitmap {
+            features |= 1;
+            put(0x60, &at.to_le_bytes());
+        }
         if self.recovery.is_some() {
             features |= 2;
         }
@@ -243,7 +291,10 @@ impl Sb {
         put(992, self.number);
         put(995, u32::from(self.role));
         put(996, 0b110);
-        put(33, u32::from(self.clean));
+        put(
+            33,
+            u32::from(self.clean) | if self.bitmap.is_some() { 1 << 8 } else { 0 },
+        );
         put(64, self.layout);
         put(65, self.chunk);
         let mut sum = 0u64;
