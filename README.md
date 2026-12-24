@@ -23,7 +23,6 @@ parity or read from its copy); writes RAID 0, 1 and 10 through to the members.
 The layouts follow the public RAID superblock descriptions and H. Peter Anvin's "The mathematics
 of RAID-6", and were checked against arrays made by `mdadm` 4.6 (53 of them, byte for byte against
 what the kernel read). No kernel or mdadm source was read.
-by `mdadm` 4.6. No kernel or mdadm source was read.
 
 ## Capabilities
 
