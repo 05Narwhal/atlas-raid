@@ -24,6 +24,34 @@ The layouts follow the public RAID superblock descriptions and H. Peter Anvin's 
 of RAID-6", and were checked against arrays made by `mdadm` 4.6 (53 of them, byte for byte against
 what the kernel read). No kernel or mdadm source was read.
 
+## Quick start
+
+Give it every disk you have, as `atlas-fs-core` block sources.
+
+```rust,no_run
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use atlas_fs_core::io::block::BlockSource;
+
+fn arrays(disks: Vec<Arc<dyn BlockSource>>) -> atlas_fs_core::error::Result<()> {
+    let mut groups = BTreeMap::new();
+    for disk in disks {
+        if let Some(member) = atlas_raid::probe(disk.as_ref())? {
+            groups.entry(member.array.to_string()).or_insert_with(Vec::new).push((member, disk));
+        }
+    }
+    for members in groups.values() {
+        let array = atlas_raid::assemble(members)?;
+        match &array.source {
+            Some(source) => println!("{}: {} bytes", array.name, source.len()),
+            None => println!("{}: {:?}", array.name, array.why_unreadable),
+        }
+    }
+    Ok(())
+}
+```
+
 ## Capabilities
 
 <!-- capabilities:md-raid -->
