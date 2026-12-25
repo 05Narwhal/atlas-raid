@@ -52,7 +52,10 @@ const ROLE_JOURNAL: u16 = 0xFFFD;
 
 /// A 128-bit identifier, shown the way `mdadm` shows it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Uuid(pub [u8; 16]);
+pub struct Uuid(
+    /// The sixteen bytes, in the order `mdadm` prints them.
+    pub [u8; 16],
+);
 
 impl fmt::Display for Uuid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

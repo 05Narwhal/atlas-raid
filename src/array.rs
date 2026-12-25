@@ -55,7 +55,8 @@ pub struct Array {
     pub used: Vec<usize>,
     /// The array as a target: only from [`assemble_writable`], and only when it may be written.
     pub target: Option<Arc<dyn BlockTarget>>,
-    /// Why it may not be written, however it was assembled; `None` when it could be.
+    /// Why a readable array may not be written, however it was assembled; `None` when it could
+    /// be, and for an unreadable one (see [`Array::why_unreadable`]).
     pub why_not_writable: Option<String>,
 }
 

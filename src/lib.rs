@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Julian A. Loy.
 
 //! Linux MD RAID (mdadm): finding a member's superblock and assembling an array from its
-//! members, on any [`BlockSource`](atlas_fs_core::io::block::BlockSource). Read only.
+//! members, on any [`BlockSource`](atlas_fs_core::io::block::BlockSource). RAID 0, 1, 4, 5, 6
+//! and 10 are read, degraded too; RAID 0, 1 and 10 can be written.
 //!
 //! The layouts follow the public "RAID superblock formats" description on the Linux RAID wiki
 //! and were checked against arrays made by `mdadm`; no kernel or mdadm source was read.
@@ -10,9 +11,11 @@
 //! - [`probe`] says whether a device or partition is a member. A member must never be mounted as
 //!   a plain filesystem: superblocks 0.90 and 1.0 sit at the end, so a mirror leg starts with the
 //!   filesystem itself, and writing to one leg would corrupt the array.
-//! - [`assemble`] puts members of one array together and names what is missing or wrong. RAID 1
-//!   can be read; the other levels are recognised and reported.
-
+//! - [`assemble`] puts members of one array together and names what is missing or wrong.
+//! - [`assemble_writable`] does the same with the members open for writing.
+//!
+//! The guide below covers each topic.
+#![doc = include_str!("../docs/guide.md")]
 // On-disk values are hostile: no unchecked arithmetic, casts or indexing. CI denies warnings, so
 // each lint is also the clippy gate. Unit tests are exempt.
 #![warn(

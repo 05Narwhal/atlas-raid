@@ -10,7 +10,8 @@ parity or read from its copy); writes RAID 0, 1 and 10 through to the members.
   treat anything `probe` returns as a member, never as that filesystem.
 - `assemble` puts members of one array together, leaving out stale, rebuilding and damaged
   ones, and says what is missing. Every layout `mdadm` makes is read, complete or degraded (one
-  member gone, two for RAID 6 and 10); an array that cannot be read says why.
+  member gone for RAID 4 and 5, two for RAID 6, any number for a mirror or RAID 10 while a
+  copy of everything remains); an array that cannot be read says why.
 - `assemble_writable` is the same with the members open for writing. `Array::target` is set
   only for a complete, cleanly shut down RAID 0, 1 or 10 with no journal and no second disk
   claiming a member's place.
